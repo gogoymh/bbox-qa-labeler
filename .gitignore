@@ -6,3 +6,5 @@ vite.config.d.ts
 
 .omc
 .pem
+dist-offline/
+release/
