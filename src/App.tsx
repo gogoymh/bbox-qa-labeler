@@ -1,5 +1,7 @@
 import { ChangeEvent, PointerEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openDB } from "idb";
+import jbig2WasmUrl from "pdfjs-dist/wasm/jbig2.wasm?url";
+import openjpegWasmUrl from "pdfjs-dist/wasm/openjpeg.wasm?url";
 import {
   Download,
   FileText,
@@ -365,6 +367,39 @@ async function getPdfjs() {
   return pdfjsModulePromise;
 }
 
+// pdf.js 는 CCITT·JBIG2·JPEG2000 이미지를 wasm 디코더로 푼다. 스캔 도면은 페이지 전체가
+// 이런 이미지 한 장이라, 디코더가 없으면 오류 없이 흰 페이지로 렌더링된다.
+// `?url` 은 일반 빌드에서 정적 파일 경로, 단일 파일(폐쇄망) 빌드에서 data: URL 이 된다.
+const PDF_WASM_URLS: Record<string, string> = {
+  "jbig2.wasm": jbig2WasmUrl,
+  "openjpeg.wasm": openjpegWasmUrl,
+};
+
+async function readBinaryUrl(url: string) {
+  // data: URL 은 직접 디코딩한다. file:// 로 연 페이지에서도 fetch 에 기대지 않는다.
+  if (url.startsWith("data:")) {
+    const base64 = url.slice(url.indexOf(",") + 1);
+    return Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+  }
+
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`${url} 을(를) 불러오지 못했습니다. (${response.status})`);
+  }
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+// pdf.js 워커가 요청하는 바이너리 리소스를 번들에 넣은 파일로 응답한다.
+class BundledBinaryDataFactory {
+  async fetch({ kind, filename }: { kind: string; filename: string }) {
+    const url = kind === "wasmUrl" ? PDF_WASM_URLS[filename] : undefined;
+    if (!url) {
+      throw new Error(`pdf.js 리소스가 번들에 없습니다: ${kind}/${filename}`);
+    }
+    return readBinaryUrl(url);
+  }
+}
+
 function isPdfFile(file: File) {
   return file.type === "application/pdf" || /\.pdf$/i.test(file.name);
 }
@@ -378,7 +413,10 @@ function estimateDataUrlBytes(dataUrl: string) {
 async function readPdfFile(file: File): Promise<ImageAsset[]> {
   const pdfjs = await getPdfjs();
   const buffer = await file.arrayBuffer();
-  const loadingTask = pdfjs.getDocument({ data: new Uint8Array(buffer) });
+  const loadingTask = pdfjs.getDocument({
+    data: new Uint8Array(buffer),
+    BinaryDataFactory: BundledBinaryDataFactory,
+  });
   const pdf = await loadingTask.promise;
 
   try {
