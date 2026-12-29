@@ -384,7 +384,7 @@ button {
 
 .imageItem {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 36px;
+  grid-template-columns: minmax(0, 1fr) 36px 36px;
   align-items: center;
   gap: 6px;
   padding: 6px;

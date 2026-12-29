@@ -10,11 +10,13 @@
     "build:offline": "tsc --noEmit && vite build -c vite.offline.config.ts"
   },
   "dependencies": {
+    "fflate": "0.8.4",
     "idb": "^8.0.3",
     "lucide-react": "^0.468.0",
     "pdfjs-dist": "^6.1.200",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "utif2": "4.1.0"
   },
   "devDependencies": {
     "@types/react": "^19.0.1",

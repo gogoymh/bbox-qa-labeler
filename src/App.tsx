@@ -7,6 +7,7 @@ import {
   FileText,
   FolderOpen,
   Hand,
+  ImageDown,
   ImagePlus,
   ListPlus,
   Maximize,
@@ -310,6 +311,46 @@ function sanitizeDownloadName(value: string) {
     .slice(0, 120);
 }
 
+function downloadBlob(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = fileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
+
+// 파일 이름에 쓸 수 없는 문자를 바꾼다. ZIP 안에서 "/" 는 폴더로 풀리므로 함께 막는다.
+// macOS 에서 온 한글 이름은 자모가 분리돼 있어(NFD) Windows 에서 풀면 깨져 보이므로 NFC 로 합친다.
+function toSafeFileName(name: string) {
+  return name.normalize("NFC").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").trim() || "image";
+}
+
+// 같은 이름의 이미지가 ZIP 안에서 서로 덮어쓰지 않게 "이름 (2).png" 처럼 번호를 붙인다.
+function buildUniqueFileNames(names: string[]) {
+  const used = new Set<string>();
+  return names.map((name) => {
+    const safeName = toSafeFileName(name);
+    const dot = safeName.lastIndexOf(".");
+    const base = dot > 0 ? safeName.slice(0, dot) : safeName;
+    const extension = dot > 0 ? safeName.slice(dot) : "";
+
+    let candidate = safeName;
+    for (let count = 2; used.has(candidate.toLowerCase()); count += 1) {
+      candidate = `${base} (${count})${extension}`;
+    }
+    used.add(candidate.toLowerCase());
+    return candidate;
+  });
+}
+
+function buildImagesZipFileName(images: ImageAsset[]) {
+  const firstImageName = sanitizeDownloadName(getBaseFileName(images[0]?.name ?? "")) || "cad-qa-label";
+  return `${firstImageName}-and-${images.length - 1}-more.images.zip`;
+}
+
 function buildDownloadFileName(records: DatasetRecord[]) {
   const imageNames = Array.from(new Set(records.map((record) => record.image.name)));
   const firstImageName = sanitizeDownloadName(getBaseFileName(imageNames[0] ?? "cad-qa-label"));
@@ -350,7 +391,8 @@ function readImageFile(file: File): Promise<ImageAsset> {
 }
 
 const PDF_RENDER_SCALE = 2;
-const PDF_MAX_DIMENSION = 4000;
+// PDF·TIFF 페이지를 PNG 로 바꿀 때 긴 변의 최대 픽셀 수.
+const PAGE_MAX_DIMENSION = 4000;
 
 let pdfjsModulePromise: Promise<typeof import("pdfjs-dist")> | null = null;
 
@@ -378,8 +420,11 @@ const PDF_WASM_URLS: Record<string, string> = {
 async function readBinaryUrl(url: string) {
   // data: URL 은 직접 디코딩한다. file:// 로 연 페이지에서도 fetch 에 기대지 않는다.
   if (url.startsWith("data:")) {
-    const base64 = url.slice(url.indexOf(",") + 1);
-    return Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+    const comma = url.indexOf(",");
+    const payload = url.slice(comma + 1);
+    return /;base64$/i.test(url.slice(0, comma))
+      ? Uint8Array.from(atob(payload), (char) => char.charCodeAt(0))
+      : new TextEncoder().encode(decodeURIComponent(payload));
   }
 
   const response = await fetch(url);
@@ -410,6 +455,24 @@ function estimateDataUrlBytes(dataUrl: string) {
   return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
 }
 
+function canvasToPngAsset(canvas: HTMLCanvasElement, name: string): ImageAsset {
+  const dataUrl = canvas.toDataURL("image/png");
+  // 브라우저 캔버스 한도를 넘으면 오류 없이 빈 "data:," 가 나온다.
+  if (!dataUrl.startsWith("data:image/png")) {
+    throw new Error(`${name} 이미지가 너무 커서 변환하지 못했습니다. (${canvas.width}x${canvas.height})`);
+  }
+
+  return {
+    id: createId("image"),
+    name,
+    type: "image/png",
+    size: estimateDataUrlBytes(dataUrl),
+    width: canvas.width,
+    height: canvas.height,
+    dataUrl,
+  };
+}
+
 async function readPdfFile(file: File): Promise<ImageAsset[]> {
   const pdfjs = await getPdfjs();
   const buffer = await file.arrayBuffer();
@@ -428,7 +491,7 @@ async function readPdfFile(file: File): Promise<ImageAsset[]> {
       const page = await pdf.getPage(pageNumber);
       const baseViewport = page.getViewport({ scale: 1 });
       const longestSide = Math.max(baseViewport.width, baseViewport.height) || 1;
-      const scale = Math.min(PDF_RENDER_SCALE, PDF_MAX_DIMENSION / longestSide);
+      const scale = Math.min(PDF_RENDER_SCALE, PAGE_MAX_DIMENSION / longestSide);
       const viewport = page.getViewport({ scale });
 
       const canvas = document.createElement("canvas");
@@ -442,18 +505,8 @@ async function readPdfFile(file: File): Promise<ImageAsset[]> {
       await page.render({ canvas, viewport }).promise;
       page.cleanup();
 
-      const dataUrl = canvas.toDataURL("image/png");
       const suffix = String(pageNumber).padStart(padWidth, "0");
-
-      pages.push({
-        id: createId("image"),
-        name: `${baseName}-p${suffix}.png`,
-        type: "image/png",
-        size: estimateDataUrlBytes(dataUrl),
-        width: canvas.width,
-        height: canvas.height,
-        dataUrl,
-      });
+      pages.push(canvasToPngAsset(canvas, `${baseName}-p${suffix}.png`));
     }
 
     if (pages.length === 0) {
@@ -464,6 +517,159 @@ async function readPdfFile(file: File): Promise<ImageAsset[]> {
   } finally {
     await loadingTask.destroy();
   }
+}
+
+// UTIF 가 풀 수 있는 TIFF 압축 방식(Compression 태그 259 값).
+// 목록에 없는 방식은 UTIF 가 오류 없이 빈 이미지를 돌려주므로 미리 막는다.
+const TIFF_SUPPORTED_COMPRESSIONS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 32773, 32946]);
+// 디코딩하면 픽셀당 4바이트를 쓴다. 1억 5천만 픽셀(약 600MB)까지만 받는다.
+const TIFF_MAX_PIXELS = 150_000_000;
+
+async function loadUtif() {
+  const module = await import("utif2");
+  // UTIF 는 CommonJS 모듈이라 번들러에 따라 default 아래에 들어온다.
+  return module.default ?? module;
+}
+
+let utifModulePromise: ReturnType<typeof loadUtif> | null = null;
+
+function getUtif() {
+  utifModulePromise ??= loadUtif();
+  return utifModulePromise;
+}
+
+function isTiffFile(file: File) {
+  return file.type === "image/tiff" || /\.tiff?$/i.test(file.name);
+}
+
+function readTiffTag(ifd: Record<string, unknown>, tag: string) {
+  const value = ifd[tag];
+  return Array.isArray(value) && typeof value[0] === "number" ? value[0] : undefined;
+}
+
+// 면적 평균으로 축소한다. 캔버스 drawImage 축소는 배율이 크면 픽셀을 건너뛰어서
+// 스캔 도면의 1~2픽셀 선이 사라진다. 원본 픽셀은 모두 대상 픽셀 하나에 반영된다.
+function downscaleRgba(source: Uint8Array, width: number, height: number, targetWidth: number, targetHeight: number) {
+  const output = new ImageData(targetWidth, targetHeight);
+  const targetX = new Uint32Array(width);
+  const columnCount = new Uint32Array(targetWidth);
+  for (let x = 0; x < width; x += 1) {
+    targetX[x] = Math.min(targetWidth - 1, Math.floor((x * targetWidth) / width));
+    columnCount[targetX[x]] += 1;
+  }
+
+  const sums = new Uint32Array(targetWidth * 4);
+  let sourceY = 0;
+  for (let y = 0; y < targetHeight; y += 1) {
+    const endY = y === targetHeight - 1 ? height : Math.floor(((y + 1) * height) / targetHeight);
+    const rowCount = endY - sourceY;
+    sums.fill(0);
+
+    for (; sourceY < endY; sourceY += 1) {
+      let offset = sourceY * width * 4;
+      for (let x = 0; x < width; x += 1, offset += 4) {
+        const target = targetX[x] * 4;
+        sums[target] += source[offset];
+        sums[target + 1] += source[offset + 1];
+        sums[target + 2] += source[offset + 2];
+        sums[target + 3] += source[offset + 3];
+      }
+    }
+
+    const outputRow = y * targetWidth * 4;
+    for (let x = 0; x < targetWidth; x += 1) {
+      const pixels = rowCount * columnCount[x];
+      for (let channel = 0; channel < 4; channel += 1) {
+        output.data[outputRow + x * 4 + channel] = Math.round(sums[x * 4 + channel] / pixels);
+      }
+    }
+  }
+
+  return output;
+}
+
+function hasOpaquePixel(rgba: Uint8Array) {
+  for (let offset = 3; offset < rgba.length; offset += 4) {
+    if (rgba[offset] !== 0) return true;
+  }
+  return false;
+}
+
+async function readTiffFile(file: File): Promise<ImageAsset[]> {
+  const UTIF = await getUtif();
+  const buffer = await file.arrayBuffer();
+
+  let ifds: ReturnType<typeof UTIF.decode>;
+  try {
+    ifds = UTIF.decode(buffer);
+  } catch {
+    throw new Error(`${file.name} TIFF 구조를 읽지 못했습니다.`);
+  }
+
+  // 이미지가 없는 IFD 와 축소본(NewSubfileType 태그 254 의 0번 비트)은 페이지로 치지 않는다.
+  const pageIfds = ifds.filter(
+    (ifd) => readTiffTag(ifd, "t256") && readTiffTag(ifd, "t257") && !((readTiffTag(ifd, "t254") ?? 0) & 1),
+  );
+  if (pageIfds.length === 0) {
+    throw new Error(`${file.name} TIFF에서 이미지를 찾지 못했습니다.`);
+  }
+
+  const baseName = getBaseFileName(file.name);
+  const padWidth = String(pageIfds.length).length;
+  const pages: ImageAsset[] = [];
+
+  for (const [index, ifd] of pageIfds.entries()) {
+    const width = readTiffTag(ifd, "t256") ?? 0;
+    const height = readTiffTag(ifd, "t257") ?? 0;
+    const compression = readTiffTag(ifd, "t259") ?? 1;
+
+    if (!TIFF_SUPPORTED_COMPRESSIONS.has(compression)) {
+      throw new Error(`${file.name} 은(는) 지원하지 않는 TIFF 압축 방식입니다. (Compression ${compression})`);
+    }
+    if (width * height > TIFF_MAX_PIXELS) {
+      throw new Error(`${file.name} 이미지가 너무 큽니다. (${width}x${height})`);
+    }
+    // 채널을 따로 저장한(PlanarConfiguration 2) 컬러 이미지를 UTIF 는 섞어 저장한 것으로 읽어 깨진 그림을 낸다.
+    if (readTiffTag(ifd, "t284") === 2 && (readTiffTag(ifd, "t277") ?? 1) > 1) {
+      throw new Error(`${file.name} 은(는) 지원하지 않는 TIFF 채널 저장 방식입니다. (PlanarConfiguration 2)`);
+    }
+
+    let rgba: Uint8Array;
+    try {
+      UTIF.decodeImage(buffer, ifd);
+      rgba = UTIF.toRGBA8(ifd);
+    } catch {
+      throw new Error(`${file.name} TIFF 이미지를 디코딩하지 못했습니다. (${width}x${height})`);
+    }
+    // UTIF 는 해석하지 못하는 색상 방식이면 오류 없이 전부 투명한 버퍼를 돌려준다.
+    if (!hasOpaquePixel(rgba)) {
+      const photometric = readTiffTag(ifd, "t262");
+      throw new Error(`${file.name} 은(는) 지원하지 않는 TIFF 색상 방식입니다. (Photometric ${photometric})`);
+    }
+    // 여러 페이지 파일에서 디코딩한 원본이 끝까지 메모리에 남지 않게 한다.
+    ifd.data = new Uint8Array(0);
+
+    const scale = Math.min(1, PAGE_MAX_DIMENSION / Math.max(width, height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    const context = canvas.getContext("2d");
+    if (!context) {
+      throw new Error(`${file.name} TIFF 이미지를 렌더링하지 못했습니다.`);
+    }
+    context.putImageData(
+      scale < 1
+        ? downscaleRgba(rgba, width, height, canvas.width, canvas.height)
+        : new ImageData(new Uint8ClampedArray(rgba.buffer as ArrayBuffer), width, height),
+      0,
+      0,
+    );
+
+    const suffix = pageIfds.length > 1 ? `-p${String(index + 1).padStart(padWidth, "0")}` : "";
+    pages.push(canvasToPngAsset(canvas, `${baseName}${suffix}.png`));
+  }
+
+  return pages;
 }
 
 function buildExportBox(box: NormalizedBBox, image: { width: number; height: number }, index: number): ExportBBox {
@@ -997,7 +1203,7 @@ function App() {
 
   function handleFileInput(event: ChangeEvent<HTMLInputElement>) {
     const files = Array.from(event.target.files ?? []).filter(
-      (file) => file.type.startsWith("image/") || isPdfFile(file),
+      (file) => file.type.startsWith("image/") || isPdfFile(file) || isTiffFile(file),
     );
     event.target.value = "";
     if (files.length === 0) return;
@@ -1012,7 +1218,11 @@ function App() {
     try {
       const loadedGroups = await Promise.all(
         files.map((file) =>
-          isPdfFile(file) ? readPdfFile(file) : readImageFile(file).then((image) => [image]),
+          isPdfFile(file)
+            ? readPdfFile(file)
+            : isTiffFile(file)
+              ? readTiffFile(file)
+              : readImageFile(file).then((image) => [image]),
         ),
       );
       const loadedImages = loadedGroups.flat();
@@ -1244,15 +1454,35 @@ function App() {
     const blob = new Blob([JSON.stringify(project, null, 2)], {
       type: "application/json;charset=utf-8",
     });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = buildDownloadFileName(records);
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, buildDownloadFileName(records));
     // 다운로드 후에도 저장된 묶음을 그대로 유지한다.
+  }
+
+  // 라벨 없이 이미지 파일만 내려받는다. 한 장이면 그 파일을, 여러 장이면 ZIP 하나로 묶는다.
+  async function downloadImages(targets: ImageAsset[]) {
+    if (targets.length === 0) return;
+    setError(null);
+
+    try {
+      const fileNames = buildUniqueFileNames(targets.map((image) => image.name));
+      const contents = await Promise.all(targets.map((image) => readBinaryUrl(image.dataUrl)));
+
+      if (targets.length === 1) {
+        downloadBlob(new Blob([contents[0]], { type: targets[0].type || "application/octet-stream" }), fileNames[0]);
+        return;
+      }
+
+      const { zipSync } = await import("fflate");
+      const entries: Record<string, Uint8Array> = {};
+      fileNames.forEach((fileName, index) => {
+        entries[fileName] = contents[index];
+      });
+      // PNG·JPEG 는 이미 압축돼 있어 다시 압축하지 않고 그대로 담는다.
+      const zip = zipSync(entries, { level: 0 });
+      downloadBlob(new Blob([zip], { type: "application/zip" }), buildImagesZipFileName(targets));
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : "이미지를 내려받지 못했습니다.");
+    }
   }
 
   function getLayerPoint(event: PointerEvent<HTMLDivElement>): Point | null {
@@ -1473,7 +1703,7 @@ function App() {
             ref={fileInputRef}
             className="srOnly"
             type="file"
-            accept="image/*,application/pdf,.pdf"
+            accept="image/*,application/pdf,.pdf,.tif,.tiff"
             multiple
             onChange={handleFileInput}
           />
@@ -1495,6 +1725,16 @@ function App() {
           <button className="button primary" type="button" onClick={downloadDataset} disabled={!canDownload}>
             <Download size={18} aria-hidden="true" />
             JSON 다운로드
+          </button>
+          <button
+            className="button secondary"
+            type="button"
+            title={images.length > 1 ? "모든 이미지를 ZIP 하나로 내려받습니다" : "이미지 파일을 내려받습니다"}
+            onClick={() => void downloadImages(images)}
+            disabled={images.length === 0}
+          >
+            <ImageDown size={18} aria-hidden="true" />
+            이미지 다운로드
           </button>
           <button
             className="button danger"
@@ -1559,6 +1799,14 @@ function App() {
                             {image.width}x{image.height} · {formatBytes(image.size)} · 묶음 {imageRecordCount}개
                           </small>
                         </span>
+                      </button>
+                      <button
+                        className="iconButton"
+                        type="button"
+                        title="이 이미지 다운로드"
+                        onClick={() => void downloadImages([image])}
+                      >
+                        <ImageDown size={16} aria-hidden="true" />
                       </button>
                       <button
                         className="iconButton danger"
